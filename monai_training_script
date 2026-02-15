@@ -1,0 +1,217 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Created on Fri Feb 13 17:00:37 2026
+
+@author: mariia
+"""
+
+import os
+import glob
+import json
+import torch
+import numpy as np
+from sklearn.model_selection import train_test_split
+from monai.data import CacheDataset, DataLoader
+from monai.transforms import (
+    Compose, LoadImaged, EnsureChannelFirstd, ScaleIntensityd,
+    RandRotate90d, EnsureTyped, RandCropByPosNegLabeld, MapTransform
+)
+from monai.networks.nets import UNet
+from monai.metrics import DiceMetric
+from monai.losses import DiceCELoss
+from monai.inferers import sliding_window_inference
+
+# ==========================================
+# 1. CONFIGURATION
+# ==========================================
+VOLUME_DIR = "images"
+LABEL_DIR = "labels"
+Filename_Pattern = "scan_*.nii.gz"
+
+OUTPUT_DIR = "3d_unet_run_01"
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+CROP_SIZE = (24, 512, 512) 
+
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+print(f"Using Device: {device}")
+print(f"Saving outputs to: {OUTPUT_DIR}")
+
+# ==========================================
+# 2. DYNAMIC ORIENTATION FIXER
+# ==========================================
+class EnsureDepthFirstd(MapTransform):
+    """
+    Finds the smallest spatial dimension (Depth) and forces it to be the first 
+    spatial axis (C, D, H, W) regardless of if it's 27, 28, or something else.
+    """
+    def __call__(self, data):
+        d = dict(data)
+        for key in self.keys:
+            img = d[key]
+            shape = img.shape # e.g. (1, 27, 1152, 1936) or (1, 1152, 1936, 28)
+            
+            # Extract only the spatial dimensions (ignore the channel at index 0)
+            spatial_shapes = [shape[1], shape[2], shape[3]]
+            
+            # Find the index of the smallest dimension (0, 1, or 2) and map back to shape (1, 2, or 3)
+            min_dim_idx = spatial_shapes.index(min(spatial_shapes)) + 1
+            
+            if min_dim_idx == 1:
+                pass # Already (C, D, H, W)
+            elif min_dim_idx == 3:
+                # Shape is (C, H, W, D) -> Permute to (C, D, H, W)
+                img = img.permute(0, 3, 1, 2)
+            elif min_dim_idx == 2:
+                # Shape is (C, H, D, W) -> Permute to (C, D, H, W)
+                img = img.permute(0, 2, 1, 3)
+                
+            d[key] = img
+        return d
+
+# ==========================================
+# 3. DATA SPLITTING & LOADING
+# ==========================================
+def get_file_list(img_dir, label_dir):
+    images = sorted(glob.glob(os.path.join(img_dir, Filename_Pattern)))
+    labels = sorted(glob.glob(os.path.join(label_dir, Filename_Pattern)))
+    if len(images) == 0: raise ValueError("No images found!")
+    return [{"image": img, "label": lbl} for img, lbl in zip(images, labels)]
+
+all_files = get_file_list(VOLUME_DIR, LABEL_DIR)
+
+# 70% Train
+train_files, temp_files = train_test_split(all_files, test_size=0.30, random_state=42)
+# 15% Val, 15% Test
+val_files, test_files = train_test_split(temp_files, test_size=0.50, random_state=42)
+
+print(f"Dataset Split: {len(train_files)} Train | {len(val_files)} Val | {len(test_files)} Test")
+
+# Save Test files for future reference
+test_list_path = os.path.join(OUTPUT_DIR, "test_files.json")
+with open(test_list_path, "w") as f:
+    json.dump(test_files, f, indent=4)
+
+# ==========================================
+# 4. TRANSFORMS & DATASETS
+# ==========================================
+train_transforms = Compose([
+    LoadImaged(keys=["image", "label"]),
+    EnsureChannelFirstd(keys=["image", "label"]),
+    EnsureDepthFirstd(keys=["image", "label"]), # Automatically handles 27 or 28
+    ScaleIntensityd(keys=["image"]),
+    RandCropByPosNegLabeld(
+        keys=["image", "label"],
+        label_key="label",
+        spatial_size=CROP_SIZE,
+        pos=1, neg=1, num_samples=4
+    ),
+    RandRotate90d(keys=["image", "label"], prob=0.5, spatial_axes=[1, 2]),
+    EnsureTyped(keys=["image", "label"]),
+])
+
+# Val/Test transforms don't get cropped or rotated
+eval_transforms = Compose([
+    LoadImaged(keys=["image", "label"]),
+    EnsureChannelFirstd(keys=["image", "label"]),
+    EnsureDepthFirstd(keys=["image", "label"]),
+    ScaleIntensityd(keys=["image"]),
+    EnsureTyped(keys=["image", "label"]),
+])
+
+# Datasets
+train_ds = CacheDataset(data=train_files, transform=train_transforms, cache_rate=1.0, num_workers=4)
+train_loader = DataLoader(train_ds, batch_size=4, shuffle=True, num_workers=4)
+
+val_ds = CacheDataset(data=val_files, transform=eval_transforms, cache_rate=1.0, num_workers=4)
+val_loader = DataLoader(val_ds, batch_size=1, num_workers=4)
+
+test_ds = CacheDataset(data=test_files, transform=eval_transforms, cache_rate=1.0, num_workers=4)
+test_loader = DataLoader(test_ds, batch_size=1, num_workers=4)
+
+# ==========================================
+# 5. MODEL SETUP
+# ==========================================
+model = UNet(
+    spatial_dims=3,
+    in_channels=1,
+    out_channels=2,
+    channels=(16, 32, 64, 128, 256),
+    strides=(2, 2, 2, 2),
+    num_res_units=2,
+).to(device)
+
+loss_function = DiceCELoss(to_onehot_y=True, softmax=True)
+optimizer = torch.optim.Adam(model.parameters(), lr=1e-4)
+dice_metric = DiceMetric(include_background=False, reduction="mean")
+
+# ==========================================
+# 6. TRAINING LOOP
+# ==========================================
+max_epochs = 100
+best_metric = -1
+save_path = os.path.join(OUTPUT_DIR, "best_model_3d_lab.pth")
+
+print("\n--- Starting Training ---")
+for epoch in range(max_epochs):
+    print(f"Epoch {epoch + 1}/{max_epochs}")
+    model.train()
+    epoch_loss = 0
+    step = 0
+    
+    for batch_data in train_loader:
+        step += 1
+        inputs, labels = batch_data["image"].to(device), batch_data["label"].to(device)
+        optimizer.zero_grad()
+        outputs = model(inputs)
+        loss = loss_function(outputs, labels)
+        loss.backward()
+        optimizer.step()
+        epoch_loss += loss.item()
+        
+    print(f"  Training Loss: {epoch_loss / step:.4f}")
+
+    # Validate every 2 epochs
+    if (epoch + 1) % 2 == 0:
+        model.eval()
+        with torch.no_grad():
+            for val_data in val_loader:
+                val_inputs, val_labels = val_data["image"].to(device), val_data["label"].to(device)
+                
+                # Sliding window rebuilds the full volume prediction from crop-sized chunks
+                val_outputs = sliding_window_inference(val_inputs, CROP_SIZE, 4, model)
+                
+                val_outputs = [monai.transforms.AsDiscrete(argmax=True, to_onehot=2)(i) for i in val_outputs]
+                val_labels = [monai.transforms.AsDiscrete(to_onehot=2)(i) for i in val_labels]
+                dice_metric(y_pred=val_outputs, y=val_labels)
+
+            metric = dice_metric.aggregate().item()
+            dice_metric.reset()
+            print(f"  Validation Dice: {metric:.4f}")
+
+            if metric > best_metric:
+                best_metric = metric
+                torch.save(model.state_dict(), save_path)
+                print(f"  >>> New Best Model Saved to {save_path}!")
+
+# ==========================================
+# 7. FINAL TEST EVALUATION
+# ==========================================
+print("\n--- Training Complete. Running Final Test Evaluation ---")
+
+# Load the best model weights we just trained
+model.load_state_dict(torch.load(save_path))
+model.eval()
+
+with torch.no_grad():
+    for test_data in test_loader:
+        test_inputs, test_labels = test_data["image"].to(device), test_data["label"].to(device)
+        test_outputs = sliding_window_inference(test_inputs, CROP_SIZE, 4, model)
+        
+        test_outputs = [monai.transforms.AsDiscrete(argmax=True, to_onehot=2)(i) for i in test_outputs]
+        test_labels = [monai.transforms.AsDiscrete(to_onehot=2)(i) for i in test_labels]
+        dice_metric(y_pred=test_outputs, y=test_labels)
+
+final_test_metric = dice_metric.aggregate().item()
+print(f"🏆 Final Test Set Dice Score: {final_test_metric:.4f}")
